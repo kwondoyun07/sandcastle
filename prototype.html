@@ -1,0 +1,899 @@
+<meta charset="utf-8">
+<title>Sandcastle web feasibility spike — WebGL2 heightfield sand + water</title>
+<style>
+  html,body{margin:0;height:100%;background:#9fb3bd;overflow:hidden;
+    font:13px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color:#2b2b2b}
+  canvas{display:block;width:100%;height:100%;cursor:crosshair}
+  #hud{position:fixed;top:10px;left:10px;background:rgba(255,255,255,.86);
+    padding:10px 12px;border-radius:10px;max-width:250px;backdrop-filter:blur(4px)}
+  #hud b{font-size:12px}
+  #stats{font-variant-numeric:tabular-nums;margin:6px 0 8px;font-size:12px}
+  .tool{display:inline-block;padding:3px 7px;margin:2px 2px 0 0;border-radius:6px;
+    background:#e7e2d6;cursor:pointer;user-select:none;font-size:11px}
+  .tool.on{background:#d8593f;color:#fff}
+  label{display:block;font-size:11px;margin-top:5px}
+  input[type=range]{width:100%}
+</style>
+<canvas id="c"></canvas>
+<div id="hud">
+  <b>Sand + water heightfield sim</b>
+  <div id="stats">booting…</div>
+  <div id="tools"></div>
+  <label>Brush size <input id="rad" type="range" min="3" max="60" value="18"></label>
+  <label>Tide <input id="tide" type="range" min="0" max="100" value="55"></label>
+  <label>Sun / drying <input id="dry" type="range" min="0" max="100" value="35"></label>
+  <label>Wind <input id="wind" type="range" min="0" max="100" value="30"></label>
+  <div style="margin-top:6px;font-size:11px;color:#555">
+    drag = use tool &middot; right-drag = orbit &middot; wheel = zoom &middot; space = pause<br>
+    dry sand throws grains; damp sand slumps as a mass
+  </div>
+</div>
+<script>
+"use strict";
+// sim grid resolution (N x N cells). ?n=256 for weak GPUs / software rasterizers.
+const N = Math.max(64, Math.min(1024, +(new URLSearchParams(location.search).get("n")) || 512));
+const canvas = document.getElementById("c");
+const gl = canvas.getContext("webgl2", {antialias:true, alpha:false});
+if (!gl) { document.getElementById("stats").textContent = "WebGL2 unavailable"; throw new Error("no webgl2"); }
+if (!gl.getExtension("EXT_color_buffer_float")) {
+  document.getElementById("stats").textContent = "EXT_color_buffer_float unavailable";
+  throw new Error("no float render targets");
+}
+
+/* ---------------------------------------------------------------- gl helpers */
+function sh(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) + "\n" + src);
+  return s;
+}
+function prog(vs, fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, sh(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  p.u = new Proxy({}, { get: (c,k) => k in c ? c[k] : (c[k] = gl.getUniformLocation(p, k)) });
+  return p;
+}
+function tex(data) {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, N, N, 0, gl.RGBA, gl.FLOAT, data || null);
+  for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, gl.NEAREST);
+  for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, p, gl.CLAMP_TO_EDGE);
+  return t;
+}
+function fbo(t) {
+  const f = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  return f;
+}
+/** double-buffered float target */
+function pingpong(init) {
+  const a = tex(init), b = tex(init);
+  return { read: a, write: b, fa: fbo(a), fb: fbo(b), fr: null, fw: null,
+    swap() { let t = this.read; this.read = this.write; this.write = t;
+             t = this.fa; this.fa = this.fb; this.fb = t; } };
+}
+
+/* ------------------------------------------------------------ initial beach */
+// Heights are in CELL units so slopes are dimensionless (rise per cell).
+// Ocean lies at +x. Beach slopes down into it; sea level ~10 cells.
+const SEA = 10.0;
+const init = new Float32Array(N * N * 4);
+function vnoise(x, y) {                    // cheap smooth value noise, no deps
+  let s = 0, amp = 1, f = 1;
+  for (let o = 0; o < 4; o++) {
+    s += amp * Math.sin(x * f * 6.1 + o * 1.7) * Math.cos(y * f * 5.3 + o * 2.3);
+    amp *= 0.5; f *= 2.03;
+  }
+  return s;
+}
+for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+  const u = x / (N - 1), v = y / (N - 1), i = (y * N + x) * 4;
+  // beach profile: dune at x=0 -> shallow shelf -> deeper water at x=1
+  let h = 34.0 - 40.0 * Math.pow(u, 1.25) + 2.4 * vnoise(u, v) + 1.2 * Math.sin(v * 9.0);
+  init[i]     = Math.max(h, -14.0);
+  init[i + 1] = Math.max(0.0, SEA - init[i]);        // water fills below sea level
+  init[i + 2] = init[i + 1] > 0.01 ? 1.0 : 0.0;      // moisture
+  init[i + 3] = 0.0;                                  // suspended sediment
+}
+const state = pingpong(init);
+const flux  = pingpong(new Float32Array(N * N * 4));
+
+/* ------------------------------------------------------------------ shaders */
+const QUAD_VS = `#version 300 es
+in vec2 a; out vec2 uv;
+void main(){ uv = a*0.5+0.5; gl_Position = vec4(a,0.,1.); }`;
+
+const HEAD = `#version 300 es
+precision highp float; precision highp sampler2D;
+in vec2 uv; out vec4 o;
+uniform sampler2D S;      // state: sand, water, moisture, sediment
+uniform sampler2D F;      // flux : left, right, up, down
+uniform float T;          // texel = 1/N
+uniform float dt;
+vec4 s(vec2 p){ return texture(S, clamp(p, T*0.5, 1.0-T*0.5)); }
+vec4 f(vec2 p){ return texture(F, clamp(p, T*0.5, 1.0-T*0.5)); }`;
+
+// 1. brush input + grain deposit/withdrawal + sea/tide boundary forcing
+const P_IN = prog(QUAD_VS, HEAD + `
+uniform vec2 bpos, bpos1;                 // brush stroke segment (equal for a stamp)
+uniform float brad, bsand, bwater, bwet;
+uniform int bshape;                       // 0 free brush, 1 wall, 2 tower mould
+uniform float bh, bbase;                  // mould height, and the ground it stands on
+uniform float sea;                        // current tide height in cells
+uniform sampler2D D; uniform float applyD; // airborne-grain ledger (see P_SPLAT)
+
+// distance to the stroke segment, so a fast drag lays a continuous wall, not dots
+float segDist(vec2 p, vec2 a, vec2 b){
+  vec2 pa = p - a, ba = b - a;
+  float t = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-9), 0.0, 1.0);
+  return length(pa - ba * t);
+}
+void main(){
+  vec4 c = s(uv);
+  c.r = max(c.r + texture(D, uv).r * applyD, -14.0);   // grains left / grains landed
+
+  float dist = segDist(uv, bpos, bpos1);
+  float fall = smoothstep(brad, 0.0, dist);
+  if (bshape == 0) {
+    c.r = max(c.r + bsand * fall, -14.0);
+    c.g = max(c.g + bwater * fall, 0.0);
+    c.b = clamp(c.b + bwet * fall, 0.0, 1.0);
+  } else if (fall > 0.0) {
+    // a mould does not ADD sand, it packs what is there up to a shape
+    float k = clamp(dist / max(brad, 1e-5), 0.0, 1.0);
+    float target;
+    if (bshape == 1) {                                  // wall: flat top, steep flanks
+      target = bbase + bh * (1.0 - smoothstep(0.50, 1.0, k));
+    } else {                                            // tower: crenellated rim
+      vec2 r = uv - bpos;
+      float merlon = step(0.5, fract(atan(r.y, r.x) * 1.2732 + 0.5));
+      float rim = smoothstep(0.42, 0.70, k) * (1.0 - smoothstep(0.84, 1.0, k));
+      target = bbase + bh * (1.0 - smoothstep(0.84, 1.0, k)) + bh * 0.20 * merlon * rim;
+    }
+    float w = smoothstep(0.0, 0.30, fall);
+    c.r = mix(c.r, max(c.r, target), w);
+    c.b = max(c.b, 0.92 * w);          // moulding packs DAMP sand — that is why it stands
+  }
+
+  // open ocean boundary: pin the water surface to the tide in the outer band
+  float m = smoothstep(0.93, 0.995, uv.x);
+  if (m > 0.0) c.g = mix(c.g, max(0.0, sea - c.r), m * 0.6);
+  o = c;
+}`);
+
+// 2. virtual-pipes flux (Mei et al. 2007)
+const P_FLUX = prog(QUAD_VS, HEAD + `
+uniform float grav;
+void main(){
+  vec4 c = s(uv); vec4 fl = f(uv);
+  float H = c.r + c.g;
+  vec2 dx = vec2(T,0.), dy = vec2(0.,T);
+  vec4 nb = vec4(s(uv-dx).r + s(uv-dx).g, s(uv+dx).r + s(uv+dx).g,
+                 s(uv+dy).r + s(uv+dy).g, s(uv-dy).r + s(uv-dy).g);
+  vec4 nf = max(vec4(0.0), fl + dt * grav * (vec4(H) - nb));
+  // closed walls on three sides; +x is the open sea boundary
+  if (uv.x < T)       nf.x = 0.0;
+  if (uv.y > 1.0-T)   nf.z = 0.0;
+  if (uv.y < T)       nf.w = 0.0;
+  // never drain a cell below zero within one step
+  float sum = nf.x + nf.y + nf.z + nf.w;
+  if (sum > 0.0) nf *= min(1.0, c.g / (sum * dt));
+  o = nf;
+}`);
+
+// 3. water advance + velocity + erosion/deposition + sediment transport + moisture
+const P_UPD = prog(QUAD_VS, HEAD + `
+uniform float Kc, Ks, Kd, Ke, Kdry, Kabs;
+vec4 bilerp(vec2 p){
+  p = clamp(p, T*0.5, 1.0-T*0.5);
+  vec2 g = p/T - 0.5, i = floor(g), fr = g - i;
+  vec2 b = (i + 0.5) * T;
+  return mix(mix(s(b), s(b+vec2(T,0.)), fr.x),
+             mix(s(b+vec2(0.,T)), s(b+vec2(T,T)), fr.x), fr.y);
+}
+void main(){
+  vec4 c = s(uv); vec4 fl = f(uv);
+  vec2 dx = vec2(T,0.), dy = vec2(0.,T);
+  float inflow = f(uv-dx).y + f(uv+dx).x + f(uv+dy).w + f(uv-dy).z;
+  float outflow = fl.x + fl.y + fl.z + fl.w;
+  float d1 = c.g;
+  float d2 = max(0.0, d1 + dt * (inflow - outflow));
+
+  float dAvg = max(0.5*(d1+d2), 1e-4);
+  float Wx = 0.5 * (f(uv-dx).y - fl.x + fl.y - f(uv+dx).x);
+  float Wy = 0.5 * (f(uv-dy).z - fl.w + fl.z - f(uv+dy).w);
+  vec2 vel = vec2(Wx, Wy) / dAvg;
+
+  // local tilt from the sand surface
+  float hl = s(uv-dx).r, hr = s(uv+dx).r, hd = s(uv-dy).r, hu = s(uv+dy).r;
+  vec3 nrm = normalize(vec3(hl-hr, 2.0, hd-hu));
+  float sinT = max(sqrt(max(0.0, 1.0 - nrm.y*nrm.y)), 0.05);
+
+  // sediment arrives from upstream (semi-Lagrangian), then erode/deposit
+  float sed = bilerp(uv - vel * dt * T).a;
+  float speed = length(vel);
+  // shallow fast water bites hardest; deep still water drops its load
+  float cap = Kc * sinT * speed * clamp(d2 / 1.2, 0.0, 1.0) * smoothstep(3.0, 0.2, d2);
+  float h = c.r;
+  if (cap > sed) { float a = Ks * (cap - sed) * dt; a = min(a, 0.5); h -= a; sed += a; }
+  else           { float a = Kd * (sed - cap) * dt; a = min(a, sed);  h += a; sed -= a; }
+
+  d2 *= exp(-Ke * dt);                                   // evaporation
+
+  // moisture: soaks up under water, dries in the sun, seeps sideways
+  float wet = smoothstep(0.0, 0.06, d2);
+  float m = c.b;
+  m += (wet > m ? Kabs : Kdry) * (wet - m) * dt;
+  float lap = s(uv-dx).b + s(uv+dx).b + s(uv-dy).b + s(uv+dy).b - 4.0*m;
+  m = clamp(m + 0.08 * lap * dt, 0.0, 1.0);
+
+  o = vec4(h, d2, m, max(sed, 0.0));
+}`);
+
+// 4. slumping: moisture-dependent angle of repose (this is the whole game)
+const P_SLUMP = prog(QUAD_VS, HEAD + `
+uniform float talusDry, talusWet, rate;
+// symmetric pair rule => mass is conserved even though each cell only gathers
+float pairFlow(vec4 a, vec4 b){
+  float mAvg = 0.5 * (a.b + b.b);
+  float t = mix(talusDry, talusWet, smoothstep(0.0, 1.0, mAvg));
+  // saturated sand liquefies: submerged material holds a much shallower slope
+  float sub = smoothstep(0.05, 0.6, 0.5*(a.g + b.g));
+  t *= mix(1.0, 0.3, sub);
+  float diff = a.r - b.r;
+  float over = abs(diff) - t;
+  if (over <= 0.0) return 0.0;
+  return sign(diff) * over * rate;      // >0 means "a gives to b"
+}
+void main(){
+  vec4 c = s(uv);
+  vec2 dx = vec2(T,0.), dy = vec2(0.,T);
+  float dh = 0.0;
+  dh -= pairFlow(c, s(uv-dx));
+  dh -= pairFlow(c, s(uv+dx));
+  dh -= pairFlow(c, s(uv-dy));
+  dh -= pairFlow(c, s(uv+dy));
+  o = vec4(c.r + dh, c.g, c.b, c.a);
+}`);
+
+/* ================================================================= GRAINS ===
+   The heightfield holds sand that is AT REST. Sand that is MOVING becomes real
+   particles with real gravity, and how far they scatter is a function of how dry
+   they are. Mass is exact: a grain withdraws its mass from the cell it left and
+   deposits it in the cell it lands on, both through one additive ledger texture.
+   ========================================================================== */
+const PN = N >= 512 ? 256 : 128;          // PN*PN grains can be in flight at once
+const GRAIN = 0.055;                       // cell-heights of sand carried by one grain
+
+function ptex() {                           // RGBA32F, PN x PN
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, PN, PN, 0, gl.RGBA, gl.FLOAT,
+                new Float32Array(PN * PN * 4));
+  for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, gl.NEAREST);
+  for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, p, gl.CLAMP_TO_EDGE);
+  return t;
+}
+const gPos = [ptex(), ptex()], gVel = [ptex(), ptex()];
+let gCur = 0;
+const gFbo = [0, 1].map(i => {
+  const f = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, gPos[i], 0);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, gVel[i], 0);
+  return f;
+});
+
+// the ledger: half-float, because blending into a 32-bit float target needs
+// EXT_float_blend, which is missing on over half of iOS devices
+const ledger = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, ledger);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, N, N, 0, gl.RGBA, gl.HALF_FLOAT, null);
+for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, gl.NEAREST);
+for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, p, gl.CLAMP_TO_EDGE);
+const ledgerFbo = fbo(ledger);
+// if additive blending into the ledger is unavailable, grains must not remove
+// sand they cannot give back — so the whole layer switches off rather than leak mass
+const GRAINS_OK = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+
+/* grain state: pos = (x, y, z, phase), vel = (vx, vy, vz, mass)
+   phase 0 free slot | 1 flying | 2 spawned this frame (owes a withdrawal)
+         3 landed this frame (owes a deposit) */
+const P_GRAIN = prog(QUAD_VS, `#version 300 es
+precision highp float; precision highp sampler2D;
+in vec2 uv;
+layout(location=0) out vec4 oPos;
+layout(location=1) out vec4 oVel;
+uniform sampler2D S, GP, GV;
+uniform float T, NF, PNF, dtp, frameF;
+uniform float grav, windX, windZ, grain, seaH;
+uniform vec2 bpos, bpos1; uniform float brad, bdig;
+
+float h11(float n){ return fract(sin(n) * 43758.5453123); }
+vec4 cell(ivec2 c){ return texelFetch(S, c, 0); }
+
+void main(){
+  ivec2 slot = ivec2(gl_FragCoord.xy);
+  int i = slot.y * int(PNF) + slot.x;
+  vec4 P = texture(GP, uv), V = texture(GV, uv);
+  float phase = P.w;
+
+  if (phase == 2.0) phase = 1.0;            // withdrawal was splatted last frame
+  else if (phase == 3.0) phase = 0.0;       // deposit was splatted; slot is free
+
+  if (phase == 0.0) {
+    // ---- look for sand to pick up. Multiplying the slot index by an odd
+    // constant is a bijection mod 2^k, so no two slots claim the same cell.
+    int NC = int(NF) * int(NF);
+    uint k = (uint(i) * 2654435761u + uint(frameF) * 2246822519u) % uint(NC);
+    ivec2 c = ivec2(int(k) % int(NF), int(k) / int(NF));
+    vec4 st = cell(c);
+    float dryness = 1.0 - st.b;
+    float wet = smoothstep(0.02, 0.25, st.g);           // underwater: nothing flies
+
+    // how far past the DRY angle of repose is this cell?
+    float hl = cell(c - ivec2(1,0)).r, hr = cell(c + ivec2(1,0)).r;
+    float hd = cell(c - ivec2(0,1)).r, hu = cell(c + ivec2(0,1)).r;
+    vec2 dn = vec2(hl - hr, hd - hu);                    // downslope direction
+    float steep = max(0.0, max(max(st.r-hl, st.r-hr), max(st.r-hd, st.r-hu)) - 0.55);
+
+    vec2 uvc = (vec2(c) + 0.5) / NF;
+    vec2 pa = uvc - bpos, ba = bpos1 - bpos;
+    float tt = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-9), 0.0, 1.0);
+    float tool = bdig * smoothstep(brad, 0.0, length(pa - ba * tt));
+
+    // dry sand is picked up by the wind; damp sand is not
+    float breeze = length(vec2(windX, windZ)) * dryness * dryness * 0.010;
+    float chance = (steep * 2.2 * dryness + breeze + tool * 1.6) * (1.0 - wet);
+    float r = h11(float(i) * 0.7213 + frameF * 1.113);
+
+    if (r < chance && st.r > -13.0) {
+      float m = min(grain, max(0.0, st.r + 13.0));
+      float a  = h11(float(i) * 2.771 + frameF * 0.317) * 6.2831853;
+      float sp = h11(float(i) * 1.317 + frameF * 2.113);
+      // THE MECHANIC: dry grains leave fast and wide, damp grains barely hop
+      float spread = mix(0.06, 1.30, dryness);
+      vec2 lat = vec2(cos(a), sin(a)) * spread * (0.35 + sp)
+               + normalize(dn + 1e-6) * steep * mix(0.4, 2.2, dryness);
+      oPos = vec4(float(c.x) + 0.5, st.r + 0.35, float(c.y) + 0.5, 2.0);
+      oVel = vec4(lat.x, mix(0.15, 1.5, dryness) * (0.4 + sp) + tool * 2.0, lat.y, m);
+      return;
+    }
+    oPos = vec4(0.0); oVel = vec4(0.0);
+    return;
+  }
+
+  // ---- in flight: gravity, air drag, and wind that only carries dry grains
+  vec3 p = P.xyz, v = V.xyz;
+  v.y -= grav * dtp;
+  v.x += windX * dtp; v.z += windZ * dtp;
+  v *= (1.0 - 0.9 * dtp);
+  p += v * dtp;
+
+  ivec2 c = ivec2(clamp(p.x, 0.5, NF - 0.5), clamp(p.z, 0.5, NF - 0.5));
+  vec4 st = cell(c);
+  float ground = st.r;
+  bool inWater = st.g > 0.05 && p.y < ground + st.g;
+
+  if (p.y <= ground || inWater || p.x < 1.0 || p.z < 1.0 || p.x > NF-1.0 || p.z > NF-1.0) {
+    // dry grains skitter on impact; damp or submerged grains stick where they hit
+    float dryness = 1.0 - st.b;
+    float bounce = inWater ? 0.0 : dryness * 0.30;
+    if (bounce > 0.05 && v.y < -0.35 && p.x > 1.0 && p.z > 1.0 && p.x < NF-1.0 && p.z < NF-1.0) {
+      p.y = ground + 0.02;
+      v.y = -v.y * bounce; v.xz *= 0.55;
+      oPos = vec4(p, 1.0); oVel = vec4(v, V.w);
+    } else {
+      // clamp INSIDE the grid before depositing, or a grain blown off the edge
+      // splats outside the viewport and its mass silently vanishes
+      p.x = clamp(p.x, 0.5, NF - 0.5); p.z = clamp(p.z, 0.5, NF - 0.5);
+      p.y = ground;
+      oPos = vec4(p, 3.0); oVel = vec4(0.0, 0.0, 0.0, V.w);   // owes a deposit
+    }
+    return;
+  }
+  oPos = vec4(p, 1.0); oVel = vec4(v, V.w);
+}`);
+
+// splat: one point per grain, additively writing its mass into the ledger.
+// A grain writes -mass where it left and +mass where it landed, so the two
+// always cancel and the beach neither gains nor loses sand.
+const P_SPLAT = prog(`#version 300 es
+precision highp float; precision highp sampler2D;
+uniform sampler2D GP, GV; uniform float PNF, NF;
+out float amount;
+void main(){
+  ivec2 slot = ivec2(gl_VertexID % int(PNF), gl_VertexID / int(PNF));
+  vec4 P = texelFetch(GP, slot, 0), V = texelFetch(GV, slot, 0);
+  amount = P.w == 2.0 ? -V.w : (P.w == 3.0 ? V.w : 0.0);
+  vec2 uv = (floor(P.xz) + 0.5) / NF;
+  gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
+  gl_PointSize = 1.0;
+}`, `#version 300 es
+precision highp float;
+in float amount; out vec4 o;
+void main(){ if (amount == 0.0) discard; o = vec4(amount, 0.0, 0.0, 0.0); }`);
+
+// grains on screen
+const P_GDRAW = prog(`#version 300 es
+precision highp float; precision highp sampler2D;
+uniform sampler2D GP, GV, S; uniform mat4 MVP; uniform float PNF, NF, hs;
+out float shade; out float alive;
+void main(){
+  ivec2 slot = ivec2(gl_VertexID % int(PNF), gl_VertexID / int(PNF));
+  vec4 P = texelFetch(GP, slot, 0);
+  alive = (P.w == 1.0 || P.w == 2.0) ? 1.0 : 0.0;
+  vec3 w = vec3(P.x / NF * 2.0 - 1.0, P.y * hs, P.z / NF * 2.0 - 1.0);
+  gl_Position = MVP * vec4(w, 1.0);
+  shade = texture(S, vec2(P.x, P.z) / NF).b;
+  gl_PointSize = alive * clamp(0.02 / max(gl_Position.w, 1e-3), 1.2, 5.0);
+}`, `#version 300 es
+precision highp float;
+in float shade; in float alive; out vec4 o;
+void main(){
+  if (alive < 0.5) discard;
+  vec2 d = gl_PointCoord - 0.5;
+  if (dot(d, d) > 0.25) discard;
+  vec3 col = mix(vec3(0.99, 0.93, 0.78), vec3(0.62, 0.53, 0.41), shade);
+  o = vec4(pow(col, vec3(0.4545)), 1.0);
+}`);
+
+const emptyVao = gl.createVertexArray();
+
+/* ------------------------------------------------------------ render shaders */
+const TERRAIN_VS = `#version 300 es
+precision highp float; precision highp sampler2D;
+in vec2 g;                       // grid position in [0,1]
+uniform sampler2D S; uniform mat4 MVP; uniform float T, hs;
+uniform int water;
+out vec3 wpos; out vec2 vuv; out vec4 st;
+void main(){
+  vuv = g;
+  st = texture(S, g);
+  float y = (water == 1 ? st.r + st.g : st.r) * hs;
+  wpos = vec3(g.x*2.0-1.0, y, g.y*2.0-1.0);
+  gl_Position = MVP * vec4(wpos, 1.0);
+}`;
+
+const SAND_FS = `#version 300 es
+precision highp float; precision highp sampler2D;
+in vec3 wpos; in vec2 vuv; in vec4 st;
+uniform sampler2D S; uniform float T, hs; out vec4 o;
+void main(){
+  vec2 dx = vec2(T,0.), dy = vec2(0.,T);
+  float hl = texture(S, vuv-dx).r, hr = texture(S, vuv+dx).r;
+  float hd = texture(S, vuv-dy).r, hu = texture(S, vuv+dy).r;
+  vec3 n = normalize(vec3((hl-hr)*hs, 2.0*T*2.0, (hd-hu)*hs));
+  vec3 L = normalize(vec3(0.45, 0.8, 0.38));
+  float lam = max(dot(n, L), 0.0);
+  float ao = smoothstep(-2.0, 2.0, st.r - 0.25*(hl+hr+hd+hu));
+  vec3 dry = vec3(0.95, 0.89, 0.74), wetc = vec3(0.60, 0.51, 0.39);
+  vec3 base = mix(dry, wetc, smoothstep(0.05, 0.9, st.b));
+  vec3 col = base * (0.42 + 0.62*lam) * (0.78 + 0.22*ao);
+  col += vec3(0.05,0.05,0.04) * smoothstep(0.6, 1.0, lam);
+  o = vec4(pow(col, vec3(0.4545)), 1.0);
+}`;
+
+const WATER_FS = `#version 300 es
+precision highp float; precision highp sampler2D;
+in vec3 wpos; in vec2 vuv; in vec4 st;
+uniform sampler2D S; uniform float T, hs, time; out vec4 o;
+void main(){
+  float d = st.g;
+  if (d < 0.012) discard;
+  vec2 dx = vec2(T,0.), dy = vec2(0.,T);
+  float sl = texture(S, vuv-dx).r + texture(S, vuv-dx).g;
+  float sr = texture(S, vuv+dx).r + texture(S, vuv+dx).g;
+  float sd = texture(S, vuv-dy).r + texture(S, vuv-dy).g;
+  float su = texture(S, vuv+dy).r + texture(S, vuv+dy).g;
+  vec3 n = normalize(vec3((sl-sr)*hs, 2.0*T*2.0, (sd-su)*hs));
+  vec3 L = normalize(vec3(0.45, 0.8, 0.38));
+  float spec = pow(max(dot(reflect(-L, n), normalize(vec3(0.0,1.0,0.9))), 0.0), 48.0);
+  vec3 shallow = vec3(0.45, 0.88, 0.86), deep = vec3(0.02, 0.24, 0.46);
+  vec3 col = mix(shallow, deep, smoothstep(0.2, 7.0, d));
+  // foam: thin water at the shoreline, and surf breaking over an obstacle
+  float steep = smoothstep(0.35, 1.4, length(vec2(sl-sr, sd-su)));
+  float shore = smoothstep(0.9, 0.05, d);
+  float grain = 0.75 + 0.25*sin(vuv.x*190.0 + vuv.y*130.0 + time*2.4);
+  float foam = max(shore, steep) * grain;
+  col = mix(col, vec3(1.0), clamp(foam, 0.0, 0.9));
+  col += st.a * 3.0 * vec3(0.55, 0.47, 0.34);           // suspended sand clouds
+  col += spec;
+  float alpha = clamp(0.42 + smoothstep(0.0, 1.2, d)*0.5 + foam*0.5, 0.0, 1.0);
+  o = vec4(pow(col, vec3(0.4545)), alpha);
+}`;
+
+const P_SAND  = prog(TERRAIN_VS, SAND_FS);
+const P_WATER = prog(TERRAIN_VS, WATER_FS);
+
+/* -------------------------------------------------------------- geometry */
+const quadVao = gl.createVertexArray();
+gl.bindVertexArray(quadVao);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+const M = N;                                            // render mesh resolution
+const gv = new Float32Array(M * M * 2);
+for (let y = 0, i = 0; y < M; y++) for (let x = 0; x < M; x++) { gv[i++] = x/(M-1); gv[i++] = y/(M-1); }
+const gi = new Uint32Array((M-1) * (M-1) * 6);
+for (let y = 0, i = 0; y < M-1; y++) for (let x = 0; x < M-1; x++) {
+  const a = y*M + x;
+  gi[i++] = a; gi[i++] = a+1; gi[i++] = a+M;
+  gi[i++] = a+1; gi[i++] = a+M+1; gi[i++] = a+M;
+}
+const meshVao = gl.createVertexArray();
+gl.bindVertexArray(meshVao);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, gv, gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, gi, gl.STATIC_DRAW);
+
+/* ---------------------------------------------------------------- camera */
+// hand-rolled mat4 — a 3D lib is not worth the dependency for one fixed camera
+function mul(a, b) { const r = new Float32Array(16);
+  for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) {
+    let s = 0; for (let k = 0; k < 4; k++) s += a[k*4+j] * b[i*4+k]; r[i*4+j] = s; }
+  return r; }
+function persp(fov, asp, n, fq) { const t = 1/Math.tan(fov/2), r = new Float32Array(16);
+  r[0]=t/asp; r[5]=t; r[10]=(fq+n)/(n-fq); r[11]=-1; r[14]=2*fq*n/(n-fq); return r; }
+function lookAt(e, c, up) {
+  const z = norm([e[0]-c[0], e[1]-c[1], e[2]-c[2]]);
+  const x = norm(cross(up, z)), y = cross(z, x), r = new Float32Array(16);
+  r[0]=x[0]; r[1]=y[0]; r[2]=z[0]; r[4]=x[1]; r[5]=y[1]; r[6]=z[1];
+  r[8]=x[2]; r[9]=y[2]; r[10]=z[2];
+  r[12]=-dot(x,e); r[13]=-dot(y,e); r[14]=-dot(z,e); r[15]=1; return r;
+}
+const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+const norm=a=>{const l=Math.hypot(...a)||1; return [a[0]/l,a[1]/l,a[2]/l];};
+
+// ty follows the terrain: heights are in CELLS, so a coarser grid is physically taller
+const cam = { yaw: -0.55, pitch: 0.95, dist: 2.5, tx: 0, tz: 0, ty: 0.12 };
+function viewProj() {
+  const cy = Math.cos(cam.pitch), sy = Math.sin(cam.pitch);
+  const eye = [cam.tx + cam.dist*cy*Math.sin(cam.yaw), cam.ty + cam.dist*sy,
+               cam.tz + cam.dist*cy*Math.cos(cam.yaw)];
+  const V = lookAt(eye, [cam.tx, cam.ty, cam.tz], [0,1,0]);
+  const P = persp(0.72, canvas.width/canvas.height, 0.02, 40);
+  return { MVP: mul(P, V), eye };
+}
+
+/* ----------------------------------------------------------------- input */
+const TOOLS = [
+  { k:"pile",  label:"Pile sand",   shape:0, sand: 0.55, water: 0,    wet: 0    },
+  { k:"dig",   label:"Dig",         shape:0, sand:-0.55, water: 0,    wet: 0,   dig: 1 },
+  { k:"wall",  label:"Wall (drag)", shape:1, h: 11.0 },
+  { k:"tower", label:"Tower mould", shape:2, h: 17.0 },
+  { k:"water", label:"Water",       shape:0, sand: 0,    water: 0.16, wet: 0.05 },
+  { k:"pack",  label:"Wet / pack",  shape:0, sand: 0,    water: 0,    wet: 0.05 },
+  { k:"dryup", label:"Dry out",     shape:0, sand: 0,    water: 0,    wet:-0.05 },
+];
+let tool = 0;
+const toolsEl = document.getElementById("tools");
+TOOLS.forEach((t, i) => {
+  const b = document.createElement("span");
+  b.className = "tool" + (i === 0 ? " on" : ""); b.textContent = t.label;
+  b.onclick = () => { tool = i; [...toolsEl.children].forEach((c,j)=>c.classList.toggle("on", j===i)); };
+  toolsEl.appendChild(b);
+});
+
+let painting = false, orbiting = false, mouse = {x:0,y:0}, last = {x:0,y:0}, paused = false;
+// a mould must stand on the ground it was placed on, not on itself — otherwise
+// re-stamping the same spot grows the tower without limit
+let strokeBase = null, strokeUV = null;
+canvas.addEventListener("contextmenu", e => e.preventDefault());
+canvas.addEventListener("pointerdown", e => {
+  canvas.setPointerCapture(e.pointerId);
+  if (e.button === 2) orbiting = true; else { painting = true; strokeBase = null; strokeUV = null; }
+  last = {x:e.clientX, y:e.clientY}; mouse = {x:e.clientX, y:e.clientY};
+});
+addEventListener("pointerup", () => { painting = orbiting = false; strokeBase = null; strokeUV = null; });
+addEventListener("pointermove", e => {
+  if (orbiting) {
+    cam.yaw   -= (e.clientX - last.x) * 0.006;
+    cam.pitch  = Math.min(1.5, Math.max(0.18, cam.pitch + (e.clientY - last.y) * 0.005));
+  }
+  last = {x:e.clientX, y:e.clientY}; mouse = {x:e.clientX, y:e.clientY};
+});
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  cam.dist = Math.min(6, Math.max(0.5, cam.dist * (1 + Math.sign(e.deltaY)*0.09)));
+}, {passive:false});
+addEventListener("keydown", e => { if (e.code === "Space") { paused = !paused; e.preventDefault(); } });
+
+/** unproject the cursor onto the sand: intersect y=0, sample the real height there, redo */
+const readBuf = new Float32Array(4);
+function cursorUV(MVP, eye) {
+  const inv = invert(MVP);
+  const ndc = [ (mouse.x / innerWidth) * 2 - 1, 1 - (mouse.y / innerHeight) * 2 ];
+  const p0 = xform(inv, [ndc[0], ndc[1], -1]), p1 = xform(inv, [ndc[0], ndc[1], 1]);
+  const dir = norm([p1[0]-p0[0], p1[1]-p0[1], p1[2]-p0[2]]);
+  let planeY = 0.0, uv = null;
+  for (let it = 0; it < 2; it++) {
+    if (Math.abs(dir[1]) < 1e-6) return null;
+    const t = (planeY - eye[1]) / dir[1];
+    if (t < 0) return null;
+    uv = [ (eye[0] + dir[0]*t + 1) * 0.5, (eye[2] + dir[2]*t + 1) * 0.5 ];
+    if (uv[0] < 0 || uv[0] > 1 || uv[1] < 0 || uv[1] > 1) return null;
+    if (it === 0) {                             // one refinement against real height
+      gl.bindFramebuffer(gl.FRAMEBUFFER, state.fa);
+      gl.readPixels(Math.min(N-1, uv[0]*N|0), Math.min(N-1, uv[1]*N|0), 1, 1, gl.RGBA, gl.FLOAT, readBuf);
+      planeY = readBuf[0] * hscale;
+      cursorH = readBuf[0];
+    }
+  }
+  return uv;
+}
+let cursorH = 0;
+function xform(m, v) {
+  const o = [0,0,0,0];
+  for (let i = 0; i < 4; i++) o[i] = m[0*4+i]*v[0] + m[1*4+i]*v[1] + m[2*4+i]*v[2] + m[3*4+i];
+  return [o[0]/o[3], o[1]/o[3], o[2]/o[3]];
+}
+function invert(m) {                       // general 4x4 inverse (Gauss-Jordan)
+  const a = Array.from(m), inv = new Float32Array(16);
+  for (let i = 0; i < 4; i++) inv[i*4+i] = 1;
+  for (let c = 0; c < 4; c++) {
+    let p = c; for (let r = c+1; r < 4; r++) if (Math.abs(a[r*4+c]) > Math.abs(a[p*4+c])) p = r;
+    if (p !== c) for (let k = 0; k < 4; k++) {
+      [a[c*4+k], a[p*4+k]] = [a[p*4+k], a[c*4+k]];
+      [inv[c*4+k], inv[p*4+k]] = [inv[p*4+k], inv[c*4+k]];
+    }
+    const d = a[c*4+c] || 1e-9;
+    for (let k = 0; k < 4; k++) { a[c*4+k] /= d; inv[c*4+k] /= d; }
+    for (let r = 0; r < 4; r++) if (r !== c) {
+      const f = a[r*4+c];
+      for (let k = 0; k < 4; k++) { a[r*4+k] -= f*a[c*4+k]; inv[r*4+k] -= f*inv[c*4+k]; }
+    }
+  }
+  return inv;
+}
+
+/* ------------------------------------------------------------------- loop */
+// Heights are in cell units, so this must NOT track N or a coarser grid renders
+// as a giant. Note the caveat the report flags: talus is a slope in cells, so the
+// repose ANGLE does shift with N. 512 is the tuned grid; ?n= is a debug knob only.
+const hscale = 2.6 * (2.0 / 512);
+const SUBSTEPS = 2;
+let time = 0, frames = 0, acc = 0, fps = 0, simMs = 0;
+
+const pending = [];                        // scripted brush ops (see window.__brush)
+// tide = slow swell + faster surf, so waves actually run up and down the beach
+const seaLevel = t => SEA - 3.0 + t * 7.0
+  + 1.5 * Math.sin(time * 0.22) + 0.7 * Math.sin(time * 0.95 + 1.3);
+
+function simPass(p, srcState, srcFlux, target, setup) {
+  gl.useProgram(p);
+  gl.bindVertexArray(quadVao);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+  gl.viewport(0, 0, N, N);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, srcState);
+  gl.uniform1i(p.u.S, 0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, srcFlux);
+  gl.uniform1i(p.u.F, 1);
+  gl.uniform1f(p.u.T, 1.0 / N);
+  gl.uniform1f(p.u.dt, 0.9 / SUBSTEPS);
+  if (setup) setup(p);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+/** grains: integrate, then settle the mass ledger they owe the heightfield */
+let frameNo = 0;
+function grainStep(op, wind) {
+  if (!GRAINS_OK) return;
+  const src = gCur, dst = 1 - gCur;
+  gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+  gl.useProgram(P_GRAIN); gl.bindVertexArray(quadVao);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, gFbo[dst]);
+  gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+  gl.viewport(0, 0, PN, PN);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, state.read);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, gPos[src]);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, gVel[src]);
+  gl.uniform1i(P_GRAIN.u.S, 0); gl.uniform1i(P_GRAIN.u.GP, 1); gl.uniform1i(P_GRAIN.u.GV, 2);
+  gl.uniform1f(P_GRAIN.u.T, 1/N); gl.uniform1f(P_GRAIN.u.NF, N); gl.uniform1f(P_GRAIN.u.PNF, PN);
+  gl.uniform1f(P_GRAIN.u.dtp, 0.55); gl.uniform1f(P_GRAIN.u.frameF, frameNo++ % 65536);
+  gl.uniform1f(P_GRAIN.u.grav, 1.6); gl.uniform1f(P_GRAIN.u.grain, GRAIN);
+  gl.uniform1f(P_GRAIN.u.windX, wind * 0.9); gl.uniform1f(P_GRAIN.u.windZ, wind * 0.28);
+  gl.uniform2f(P_GRAIN.u.bpos,  op ? op.uv[0] : -9, op ? op.uv[1] : -9);
+  gl.uniform2f(P_GRAIN.u.bpos1, op ? op.uv1[0] : -9, op ? op.uv1[1] : -9);
+  gl.uniform1f(P_GRAIN.u.brad, op ? op.r : 0.01);
+  gl.uniform1f(P_GRAIN.u.bdig, op && op.dig ? 1 : 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+  gCur = dst;
+
+  // clear the ledger, then let every grain that just left or just landed post its entry
+  gl.bindFramebuffer(gl.FRAMEBUFFER, ledgerFbo);
+  gl.viewport(0, 0, N, N);
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+  gl.useProgram(P_SPLAT); gl.bindVertexArray(emptyVao);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, gPos[gCur]);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, gVel[gCur]);
+  gl.uniform1i(P_SPLAT.u.GP, 1); gl.uniform1i(P_SPLAT.u.GV, 2);
+  gl.uniform1f(P_SPLAT.u.PNF, PN); gl.uniform1f(P_SPLAT.u.NF, N);
+  gl.drawArrays(gl.POINTS, 0, PN * PN);
+  gl.disable(gl.BLEND);
+}
+
+/** one full physics tick: brush -> flux -> water/erosion -> slump */
+function simStep(sea, op, dryRate) {
+  gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+  for (let k = 0; k < SUBSTEPS; k++) {
+    simPass(P_IN, state.read, flux.read, state.fb, p => {
+      gl.uniform2f(p.u.bpos,  op ? op.uv[0]  : -9, op ? op.uv[1]  : -9);
+      gl.uniform2f(p.u.bpos1, op ? op.uv1[0] : -9, op ? op.uv1[1] : -9);
+      gl.uniform1f(p.u.brad, op ? op.r : 0.01);
+      gl.uniform1i(p.u.bshape, op ? (op.shape|0) : 0);
+      gl.uniform1f(p.u.bh, op ? (op.h || 0) : 0);
+      gl.uniform1f(p.u.bbase, op ? (op.base || 0) : 0);
+      gl.uniform1f(p.u.bsand,  op ? (op.sand  || 0) / SUBSTEPS : 0);
+      gl.uniform1f(p.u.bwater, op ? (op.water || 0) / SUBSTEPS : 0);
+      gl.uniform1f(p.u.bwet,   op ? (op.wet   || 0) / SUBSTEPS : 0);
+      gl.uniform1f(p.u.sea, sea);
+      // the grain ledger is one frame's worth, so fold it in once, not per substep
+      gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, ledger);
+      gl.uniform1i(p.u.D, 2);
+      gl.uniform1f(p.u.applyD, (GRAINS_OK && k === 0) ? 1 : 0);
+    });
+    state.swap();
+
+    simPass(P_FLUX, state.read, flux.read, flux.fb, p => gl.uniform1f(p.u.grav, 0.42));
+    flux.swap();
+
+    simPass(P_UPD, state.read, flux.read, state.fb, p => {
+      gl.uniform1f(p.u.Kc, 0.42); gl.uniform1f(p.u.Ks, 0.55); gl.uniform1f(p.u.Kd, 0.55);
+      gl.uniform1f(p.u.Ke, 0.006);
+      // sand soaks fast but dries slowly: a castle should survive minutes, not seconds
+      gl.uniform1f(p.u.Kdry, dryRate * 0.012); gl.uniform1f(p.u.Kabs, 2.5);
+    });
+    state.swap();
+
+    simPass(P_SLUMP, state.read, flux.read, state.fb, p => {
+      gl.uniform1f(p.u.talusDry, 0.55);   // ~29 deg — loose dry sand
+      gl.uniform1f(p.u.talusWet, 3.60);   // ~74 deg — damp packed sand
+      gl.uniform1f(p.u.rate, 0.16);
+    });
+    state.swap();
+  }
+}
+
+// scripting hooks, so the sim can be driven and verified without a mouse
+window.__brush = (u, v, r, sand, water, wet) =>
+  pending.push({ uv:[u,v], uv1:[u,v], r, shape:0, sand: sand||0, water: water||0, wet: wet||0 });
+/** stamp a mould: shape 1 = wall segment (u,v)->(u1,v1), shape 2 = tower */
+window.__mould = (shape, u, v, u1, v1, r, h, base) =>
+  pending.push({ uv:[u,v], uv1:[u1 ?? u, v1 ?? v], r, shape, h, base });
+window.__grainsOn = () => GRAINS_OK;
+window.__run = (n, tideT, wind) => {                  // advance n ticks immediately
+  for (let i = 0; i < n; i++) {
+    time += 0.016;
+    const op = pending.shift() || null;
+    grainStep(op, wind ?? 0);
+    simStep(seaLevel(tideT ?? 0.55), op, 0.35);
+  }
+  return pending.length;
+};
+window.__sample = (u, v) => {                          // read one cell: sand,water,moist,sed
+  const b = new Float32Array(4);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, state.fa);
+  gl.readPixels(Math.min(N-1, u*N|0), Math.min(N-1, v*N|0), 1, 1, gl.RGBA, gl.FLOAT, b);
+  return Array.from(b);
+};
+window.__totalSand = () => {
+  const b = new Float32Array(N*N*4);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, state.fa);
+  gl.readPixels(0, 0, N, N, gl.RGBA, gl.FLOAT, b);
+  let s = 0; for (let i = 0; i < b.length; i += 4) s += b[i];
+  return s;
+};
+window.__cam = o => Object.assign(cam, o);
+
+function frame(now) {
+  const dtMs = now - (frame.prev || now); frame.prev = now;
+  acc += dtMs; frames++;
+  if (acc > 500) { fps = frames * 1000 / acc; frames = 0; acc = 0; }
+
+  if (canvas.width !== innerWidth || canvas.height !== innerHeight) {
+    canvas.width = innerWidth; canvas.height = innerHeight;
+  }
+  const { MVP, eye } = viewProj();
+  const uv = painting ? cursorUV(MVP, eye) : null;   // readPixels stalls, so only while sculpting
+  const radius = document.getElementById("rad").value / N;
+  const tideSlider = document.getElementById("tide").value / 100;
+  const dryRate = document.getElementById("dry").value / 100;
+
+  const windV = document.getElementById("wind").value / 100;
+
+  if (!paused) {
+    const t0 = performance.now();
+    time += 0.016;
+    let op = pending.shift();
+    if (!op && painting && uv) {
+      const T = TOOLS[tool];
+      if (strokeBase === null) { strokeBase = cursorH; strokeUV = uv; }
+      // a wall follows the drag as a segment; a mould stamps where the cursor is
+      op = { uv: T.shape === 2 ? uv : strokeUV, uv1: uv, r: radius, base: strokeBase, ...T };
+      strokeUV = uv;
+    }
+    if (op && !op.uv1) op.uv1 = op.uv;
+    grainStep(op, windV);
+    simStep(seaLevel(tideSlider), op, dryRate);
+    simMs = performance.now() - t0;
+  }
+
+  // ---- draw
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.clearColor(0.62, 0.70, 0.74, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+  gl.bindVertexArray(meshVao);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, state.read);
+
+  gl.disable(gl.BLEND);
+  gl.useProgram(P_SAND);
+  gl.uniform1i(P_SAND.u.S, 0); gl.uniformMatrix4fv(P_SAND.u.MVP, false, MVP);
+  gl.uniform1f(P_SAND.u.T, 1/N); gl.uniform1f(P_SAND.u.hs, hscale);
+  gl.uniform1i(P_SAND.u.water, 0);
+  gl.drawElements(gl.TRIANGLES, gi.length, gl.UNSIGNED_INT, 0);
+
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.useProgram(P_WATER);
+  gl.uniform1i(P_WATER.u.S, 0); gl.uniformMatrix4fv(P_WATER.u.MVP, false, MVP);
+  gl.uniform1f(P_WATER.u.T, 1/N); gl.uniform1f(P_WATER.u.hs, hscale);
+  gl.uniform1f(P_WATER.u.time, time); gl.uniform1i(P_WATER.u.water, 1);
+  gl.drawElements(gl.TRIANGLES, gi.length, gl.UNSIGNED_INT, 0);
+
+  if (GRAINS_OK) {                                   // airborne sand, drawn as points
+    gl.disable(gl.BLEND);
+    gl.useProgram(P_GDRAW); gl.bindVertexArray(emptyVao);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, gPos[gCur]);
+    gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, gVel[gCur]);
+    gl.uniform1i(P_GDRAW.u.S, 0); gl.uniform1i(P_GDRAW.u.GP, 1); gl.uniform1i(P_GDRAW.u.GV, 2);
+    gl.uniformMatrix4fv(P_GDRAW.u.MVP, false, MVP);
+    gl.uniform1f(P_GDRAW.u.PNF, PN); gl.uniform1f(P_GDRAW.u.NF, N);
+    gl.uniform1f(P_GDRAW.u.hs, hscale);
+    gl.drawArrays(gl.POINTS, 0, PN * PN);
+  }
+
+  document.getElementById("stats").innerHTML =
+    `grid <b>${N}&times;${N}</b> (${(N*N/1000).toFixed(0)}k cells)<br>` +
+    `grains <b>${GRAINS_OK ? (PN*PN/1000).toFixed(0) + "k" : "off"}</b> in flight max<br>` +
+    `<b>${fps.toFixed(0)} fps</b> &middot; sim ${simMs.toFixed(2)} ms` + (paused ? " &middot; PAUSED" : "");
+  window.__fps = fps; window.__simMs = simMs;
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+/* --- self-check: the slump rule must conserve sand mass (run with ?test=1) --- */
+if (location.search.includes("test=1")) {
+  const sum = () => {
+    const buf = new Float32Array(N*N*4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, state.fa);
+    gl.readPixels(0, 0, N, N, gl.RGBA, gl.FLOAT, buf);
+    let s = 0; for (let i = 0; i < buf.length; i += 4) s += buf[i];
+    return s;
+  };
+  setTimeout(() => {
+    const before = sum();
+    for (let k = 0; k < 40; k++) {                    // slump only, nothing else
+      simPass(P_SLUMP, state.read, flux.read, state.fb, p => {
+        gl.uniform1f(p.u.talusDry, 0.55); gl.uniform1f(p.u.talusWet, 3.6); gl.uniform1f(p.u.rate, 0.16);
+      });
+      state.swap();
+    }
+    const after = sum();
+    const err = Math.abs(after - before) / Math.abs(before);
+    window.__test = { before, after, relErr: err, pass: err < 1e-4 };
+    console.log("slump mass conservation:", window.__test);
+  }, 1200);
+}
+</script>
